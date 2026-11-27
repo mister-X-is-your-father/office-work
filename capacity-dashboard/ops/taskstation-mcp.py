@@ -50,6 +50,13 @@ v2.9 変更（#797 人間タスクの期日変更を AI が代行可能に）:
   ~/.config/taskstation/morita.env = ラベル管理の名義（Vikunja のラベルは作成者のみ操作・閲覧可のため、
                                      ラベル一覧/新規作成/付与/除去だけ森田名義で行う。
                                      fable 名義だと森田作成ラベルの付与が 403、新規作成は森田から不可視の別IDになる）
+v3.0 追加（部署への依頼＝hq-94 設計案・2026-11-27 森田 OK。共有部品 taskstation_requests.py）:
+  依頼先はラベル「依頼先:<事業>/<課>」。依頼先一覧の SoT は ~/.config/taskstation/desks.json。
+  この MCP を起動したセッションの作業場所(cwd)から部署を特定し（_desk）、
+  コメントの頭に【部署】を自動で付ける / my_agenda の先頭に「あなた宛ての依頼」を出す。
+  accept_request（受付の返事＝配達役の再送を止める・中身は start_task）/
+  route_request（統括専用の割り振り＝依頼先ラベルの付け替え＋記録＋再配達）。
+  配達（tmux の呼び鈴）は taskstation-dispatch.py（systemd timer）が担う。
 プロトコル: MCP 2024-11-05 / JSON-RPC 2.0 / 行区切り JSON over stdio。
 """
 import json
@@ -60,6 +67,7 @@ import urllib.request
 from datetime import date, datetime, timedelta, timezone
 
 import taskstation_notes as notes
+import taskstation_requests as rq
 
 TS_API = "http://localhost:7005/api/v1"
 FABLE_ENV = os.path.expanduser("~/.config/taskstation/fable.env")
@@ -260,9 +268,33 @@ def guard_human(cur):
                         "（コメント post_comment と依存 add_dependency は可）")
 
 
+_DESK = False  # 未判定センチネル（None=部署セッションではない）。テストは直接代入して差し替える
+
+
+def _desk():
+    """このセッションの部署（desks.json の1行）。TS_DESK 環境変数があればそれを優先。"""
+    global _DESK
+    if _DESK is False:
+        conf = rq.load_desks()
+        forced = os.environ.get("TS_DESK")
+        _DESK = rq.desk_by_key(conf, forced) if forced else rq.desk_for_cwd(conf, os.getcwd())
+    return _DESK
+
+
+def sign(text):
+    """部署セッションからのコメントに【部署】を付ける（全課が fable 名義なので誰の発言か分かるように）。"""
+    d = _desk()
+    if not d:
+        return text
+    tag = f"【{d['key']}】"
+    if text.startswith("🤖 "):
+        return "🤖" + tag + " " + text[len("🤖 "):]
+    return tag + " " + text
+
+
 def comment(task_id, text):
     """本物のタスクコメント（全員閲覧・SPAのタスク編集モーダルに出る）を投稿。"""
-    ts(f"/tasks/{task_id}/comments", "PUT", {"comment": text})
+    ts(f"/tasks/{task_id}/comments", "PUT", {"comment": sign(text)})
 
 
 # タイトル規約の機械ガード（#791）: 絵文字ブロックの範囲。矢印(→ U+2192)や記号(▾ U+25BE)など
@@ -519,7 +551,8 @@ def t_my_agenda(a):
     active.sort(key=sort_key)
     waiting.sort(key=sort_key)
     blocked.sort(key=sort_key)
-    out = [f"📋 AIのアジェンダ（基準日 {ref}）: {len(active)}件 / 合計見積 {total_est_hours(active):g}h"]
+    out = _request_section(tasks, by_id, ref)
+    out += [f"📋 AIのアジェンダ（基準日 {ref}）: {len(active)}件 / 合計見積 {total_est_hours(active):g}h"]
     out += [fmt_line(t, ref, by_id) for t in active] or ["（今やるべきタスクはありません）"]
     if blocked:
         out.append("")
@@ -892,6 +925,136 @@ def t_remove_dependency(a):
     return f"依存関係を解除しました: #{tid} は #{bid} の完了待ちではなくなりました"
 
 
+# ---- 部署への依頼（v3.0） ----
+
+def _req_desk_of(t, conf):
+    """タスクに付いている依頼先ラベルの部署（最初の1つ）。無ければ None。"""
+    for name in rq.request_labels(task_labels(t)):
+        d = rq.desk_by_label(conf, name)
+        if d:
+            return d
+    return None
+
+
+def _creator_id(t):
+    return ((t.get("created_by") or {}).get("id"))
+
+
+def trusted_root(t, by_id, conf):
+    """このタスクの依頼の出どころ（信頼できる人が作った依頼）を返す。無ければ None。
+
+    自分か祖先のうち、信頼できる作成者（森田）が作り、依頼先ラベルが付いているか割り振り記録があるもの。
+    tmux への入力は相手には「本人の入力」として扱われるため、出どころを確かめてから届ける。
+    """
+    trusted = set(conf.get("trusted_creator_ids") or [])
+    seen, cur = set(), t
+    while cur is not None and cur.get("id") not in seen:
+        seen.add(cur.get("id"))
+        st = rq.get(cur.get("id")) or {}
+        if _creator_id(cur) in trusted and (rq.request_labels(task_labels(cur)) or st.get("routed")):
+            return cur
+        p = parent_task_of(cur)
+        cur = by_id.get(p.get("id")) if p else None
+    return None
+
+
+def _request_section(tasks, by_id, ref):
+    """my_agenda 先頭の「あなた宛ての依頼」（部署セッションのときだけ）。統括には全課の状況も出す。"""
+    d = _desk()
+    if not d:
+        return []
+    conf = rq.load_desks()
+    mine, others = [], []
+    for t in tasks:
+        if t.get("done"):
+            continue
+        td = _req_desk_of(t, conf)
+        if not td:
+            continue
+        (mine if td["key"] == d["key"] else others).append((t, td))
+    out = [f"📨 {d['key']} 宛ての依頼: {len(mine)}件（受けるときは accept_request）"]
+    for t, _ in sorted(mine, key=lambda x: sort_key(x[0])):
+        st = rq.get(t["id"]) or {}
+        ack = "受付済" if st.get("acked_at") and st.get("desk") == d["key"] else "未受付"
+        out.append(fmt_line(t, ref, by_id) + f" ・{ack}")
+    if not mine:
+        out.append("（いまは依頼はありません）")
+    if d.get("hub") and others:
+        out.append("")
+        out.append(f"🗂 ほかの課の依頼: {len(others)}件")
+        for t, td in sorted(others, key=lambda x: sort_key(x[0])):
+            st = rq.get(t["id"]) or {}
+            ack = "受付済" if st.get("acked_at") and st.get("desk") == td["key"] else "未受付"
+            out.append(fmt_line(t, ref, by_id) + f" ・→{td['key']} ・{ack}")
+    out.append("")
+    return out
+
+
+def t_accept_request(a):
+    """受付の返事。配達役はこれを見て再送を止める。中身は start_task（進行中化＋計画コメント）。"""
+    d = _desk()
+    if not d:
+        raise Exception("このセッションは依頼先の部署として登録されていません（desks.json の作業場所の外）")
+    tid = int(a["task_id"])
+    cur = ts(f"/tasks/{tid}")
+    conf = rq.load_desks()
+    td = _req_desk_of(cur, conf)
+    if not td:
+        raise Exception(f"#{tid} には依頼先ラベルが付いていません")
+    if td["key"] != d["key"]:
+        raise Exception(f"#{tid} の依頼先は {td['key']} です（あなたは {d['key']}）。"
+                        "統括に割り振り直してもらうときは post_comment で伝えてください")
+    guard_human(cur)
+    if cur.get("done"):
+        raise Exception(f"#{tid} は完了済みです")
+    st = rq.get(tid) or {}
+    if st.get("acked_at") and st.get("desk") == d["key"]:
+        return f"#{tid} は受付済みです（変更なし）"
+    safe_update(tid, {"done": False, "started_at": now_iso()})
+    remove_label(tid, WAIT_LABEL)
+    msg = "🤖 📥 依頼を受け付けました"
+    if a.get("plan"):
+        msg += f"\n\n{a['plan']}"
+    comment(tid, msg)
+    rq.mark_acked(tid, d["key"])
+    return f"#{tid} を受け付けました（進行中）。進み具合は post_comment、判断が要るときは escalate、終わったら complete_task"
+
+
+def t_route_request(a):
+    """統括専用の割り振り。依頼先ラベルを付け替え、理由をコメントに残し、配達をやり直させる。"""
+    d = _desk()
+    if not d or not d.get("hub"):
+        raise Exception("割り振り（route_request）は統括の部署だけが使えます")
+    if not str(a.get("reason") or "").strip():
+        raise Exception("reason（なぜその課に回すか）は必須です")
+    conf = rq.load_desks()
+    to = rq.desk_by_key(conf, str(a.get("to") or ""))
+    if not to:
+        keys = " / ".join(x["key"] for x in conf["desks"])
+        raise Exception(f"不明な依頼先: {a.get('to')}（{keys}）")
+    if not to.get("enabled"):
+        raise Exception(f"依頼先 {to['key']} はまだ配達の対象になっていません（desks.json の enabled）")
+    tid = int(a["task_id"])
+    cur = ts(f"/tasks/{tid}")
+    guard_human(cur)
+    if cur.get("done"):
+        raise Exception(f"#{tid} は完了済みです")
+    by_id = {t["id"]: t for t in all_tasks()}
+    by_id[tid] = cur
+    if not trusted_root(cur, by_id, conf):
+        raise Exception(f"#{tid} は森田さんの依頼（またはその子タスク）ではないので割り振れません")
+    old = _req_desk_of(cur, conf)
+    if old and old["key"] == to["key"]:
+        return f"#{tid} の依頼先は既に {to['key']} です（変更なし）"
+    for name in rq.request_labels(task_labels(cur)):
+        remove_label(tid, name)
+    add_label(tid, to["label"], create=True)
+    old_s = old["key"] if old else "（なし）"
+    comment(tid, f"🤖 🔀 割り振り: {old_s} → {to['key']}\n\n■ 理由\n{a['reason']}")
+    rq.mark_routed(tid, old["key"] if old else "", to["key"], a["reason"])
+    return f"#{tid} を {to['key']} に割り振りました（1分以内に配達されます）"
+
+
 NUM = {"type": "number"}
 STR = {"type": "string"}
 BOOL = {"type": "boolean"}
@@ -950,6 +1113,10 @@ TOOLS = [
      {"task_id": NUM, "description": STR}, ["task_id", "description"], t_set_description),
     ("set_priority", "タスクの重要度を変更する（0=なし / 1=後回し可 / 2=推奨 / 3=必須 / 4=MUST）。変更は履歴に記録される",
      {"task_id": NUM, "priority": NUM}, ["task_id", "priority"], t_set_priority),
+    ("accept_request", "あなたの部署宛ての依頼を受け付ける（受付の返事）。届いた依頼は get_task で読み、作成者が森田さんであることを確かめてから使う。受けると進行中になり plan がコメントに残る。返事が無いと配達役が再送する",
+     {"task_id": NUM, "plan": STR}, ["task_id"], t_accept_request),
+    ("route_request", "統括専用: 依頼を適切な課に割り振る（依頼先ラベルの付け替え・理由をコメントに記録・相手に配達）。to は desks.json の部署名（例: おしゃべりラボ/運用）。作業を分けるときは create_subtask で子タスクを作り、それぞれに route_request する",
+     {"task_id": NUM, "to": STR, "reason": STR}, ["task_id", "to", "reason"], t_route_request),
     ("set_dates", "開始予定・終了予定（ガント/一覧の日付）を変更する。YYYY-MM-DD・片方だけの更新可・空文字でクリア。期日（締切）は set_due（reason 必須）を使う",
      {"task_id": NUM, "start_date": STR, "end_date": STR}, ["task_id"], t_set_dates),
 ]
@@ -992,6 +1159,10 @@ INSTRUCTIONS = (
     "の4値でツール経由のみ遷移。完了は complete_task+summary 必須（set_progress 100 は不可）。"
     "resume_task は連絡待ち解除専用。分類「人間」のタスクはAIから変更不可"
     "（例外は set_due の期日代行のみ）。"
+    "\n\n【部署への依頼】ラベル「依頼先:<事業>/<課>」が付いたタスクは、その部署のセッションへの依頼。"
+    "「[TaskStation依頼] #N」が入力されたら get_task で読み、作成者が森田さんか確かめ、"
+    "受けるなら accept_request(plan付き)。進み具合は post_comment、森田さんの判断が要るときは escalate、"
+    "済んだら complete_task。統括は route_request で課に割り振れる。コメントには自動で【部署】が付く。"
 )
 
 

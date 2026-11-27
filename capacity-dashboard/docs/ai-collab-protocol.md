@@ -67,6 +67,23 @@ set_progress + post_comment  … 節目ごとに進捗%と作業ログを記録
 | 担当者 | 森田=人間 / fable=作業AI（manademia 等）/ taskstation-ai=TaskStation 自体の改善担当 |
 | 更新の安全 | タスク更新 API は全置換仕様。更新は必ず MCP ツール経由（safe_update が GET→merge→POST）。生 POST 禁止 |
 
+## 2.5 部署への依頼（2026-11-27〜・段階1）
+
+森田さんがタスクに依頼先ラベル「依頼先:<事業>/<課>」を付けると、その部署の Claude セッションに届く。
+
+| 段階 | 仕組み | タスクに残るもの |
+|---|---|---|
+| 届ける | `taskstation-dispatch.py`（1分毎）が部署の tmux ペインに短い呼び鈴だけを打ち込む（本文は送らない）。入力欄が空のときだけ・Enter が効いたか確認 | コメント `📨 配達` |
+| 受ける | 部署が `accept_request(task_id, plan)`。中身は start_task（進行中） | コメント `🤖【部署】 📥 依頼を受け付けました` |
+| 割り振る | 統括だけが `route_request(task_id, to, reason)`。ラベル付け替え＋再配達。分けるときは create_subtask → 子に route_request | コメント `🔀 割り振り: A → B` |
+| 返事が無い | 10分ごとに再送、3回で諦め、統括に知らせる | コメント `📨 再送` / `⚠️ 未配達` |
+| 判断待ち・完了 | 従来どおり escalate / complete_task | 従来どおり |
+
+- 届けるのは森田さん（`trusted_creator_ids`）が作った依頼と、その子タスクを統括が割り振ったものだけ（tmux の入力は相手には本人の入力として扱われるため）。
+- 部署は MCP を起動した作業場所（cwd）で決まる（desks.json の `cwd`）。部署セッションのコメントには自動で【部署】が付き、my_agenda の先頭に「宛ての依頼」が出る。部署でないセッションの動作は従来と同一。
+- ステータスは4値のまま。配達・受付の控えは `~/.local/share/taskstation-fable/requests.json`。
+- 段階1の制約: 依頼先は SPA の「分類」欄で付ける（分類は1つしか付かないため AI/AI+人間 とは併用できない。段階2で専用欄にする）。
+
 ## 3. 人間側の見え方（TaskStation で完結）
 
 - **進捗**: 一覧・かんばん・ホームの進捗%とステータスがそのまま AI の実施状況

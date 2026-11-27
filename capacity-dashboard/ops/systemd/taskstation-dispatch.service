@@ -1,0 +1,7 @@
+[Unit]
+Description=TaskStation request dispatcher (doorbell to department Claude sessions via tmux)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /home/neo/.local/bin/taskstation-dispatch.py
+TimeoutStartSec=120

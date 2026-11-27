@@ -1,0 +1,22 @@
+{
+  "_doc": "依頼先の一覧（SoT は leo の ~/.config/taskstation/desks.json。これは雛形）。label 省略時は「依頼先:<key>」。enabled=false の部署には配達しない。hub=true は統括（route_request を使える）。",
+  "trusted_creator_ids": [7],
+  "desks": [
+    {"key": "おしゃべりラボ/統括", "business": "おしゃべりラボ", "hub": true, "enabled": true,
+     "tmux_session": "おしゃべりラボ-統括", "cwd": "~/apps/oshaberi-lab/hq"},
+    {"key": "おしゃべりラボ/戦略", "business": "おしゃべりラボ", "enabled": false,
+     "tmux_session": "おしゃべりラボ-戦略", "cwd": "~/apps/oshaberi-lab/strategy"},
+    {"key": "おしゃべりラボ/内容", "business": "おしゃべりラボ", "enabled": false,
+     "tmux_session": "おしゃべりラボ-コンテンツ制作", "cwd": "~/apps/oshaberi-lab/content"},
+    {"key": "おしゃべりラボ/映像", "business": "おしゃべりラボ", "enabled": false,
+     "tmux_session": "おしゃべりラボ-映像", "cwd": "~/apps/oshaberi-lab/video"},
+    {"key": "おしゃべりラボ/運用", "business": "おしゃべりラボ", "enabled": false,
+     "tmux_session": "おしゃべりラボ-運用", "cwd": "~/apps/oshaberi-lab/ops"},
+    {"key": "おしゃべりラボ/サポート", "business": "おしゃべりラボ", "enabled": false,
+     "tmux_session": "おしゃべりラボ-サポート", "cwd": "~/apps/oshaberi-lab/support"},
+    {"key": "おしゃべりラボ/事務", "business": "おしゃべりラボ", "enabled": false,
+     "tmux_session": "おしゃべりラボ-事務", "cwd": "~/apps/oshaberi-lab/admin"},
+    {"key": "おしゃべりラボ/集客", "business": "おしゃべりラボ", "enabled": false,
+     "tmux_session": "おしゃべりラボ-集客", "cwd": "~/apps/oshaberi-lab/marketing"}
+  ]
+}
