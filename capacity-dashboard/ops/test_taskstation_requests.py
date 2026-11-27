@@ -208,5 +208,129 @@ class Tools(unittest.TestCase):
         self.assertIsNone(mcp.trusted_root(self.tasks[5], self.tasks, CONF))
 
 
+def cm(cid, author, text="x"):
+    return {"id": cid, "author": {"id": author}, "comment": text}
+
+
+class Replies(unittest.TestCase):
+    T = {7}
+
+    def test_new_human_comments(self):
+        cs = [cm(1, 7), cm(2, 8), cm(3, 7)]
+        self.assertEqual([c["id"] for c in dsp.new_human_comments(cs, 1, self.T)], [3])
+        self.assertEqual(dsp.new_human_comments(cs, 3, self.T), [])
+
+    def test_ack_by_desk_comment_not_by_bot_or_morita(self):
+        p = {"max_cid": 5, "status_at_send": "waiting"}
+        self.assertFalse(dsp.reply_acked(p, [cm(6, 8, "📨 配達: …")], "waiting", self.T))
+        self.assertFalse(dsp.reply_acked(p, [cm(6, 8, "⚠️ 未配達: …")], "waiting", self.T))
+        self.assertFalse(dsp.reply_acked(p, [cm(6, 7, "追記")], "waiting", self.T))
+        self.assertFalse(dsp.reply_acked(p, [cm(5, 8, "古い")], "waiting", self.T))
+        self.assertTrue(dsp.reply_acked(p, [cm(6, 8, "🤖【統括】 承知")], "waiting", self.T))
+
+    def test_ack_by_status_move(self):
+        self.assertTrue(dsp.reply_acked({"max_cid": 5, "status_at_send": "waiting"}, [], "doing", self.T))
+
+    def test_human_status_change(self):
+        self.assertTrue(dsp.human_status_change("waiting", "done", 0, 10 ** 6))
+        self.assertTrue(dsp.human_status_change("waiting", "todo", 0, 10 ** 6))
+        self.assertFalse(dsp.human_status_change("waiting", "done", 10 ** 6 - 30, 10 ** 6))  # AI の印あり
+        self.assertFalse(dsp.human_status_change("doing", "done", 0, 10 ** 6))
+        self.assertFalse(dsp.human_status_change("waiting", "waiting", 0, 10 ** 6))
+
+    def test_reply_text(self):
+        msg = dsp.reply_text({"id": 846, "title": "決める"}, 2, "done")
+        self.assertIn("[TaskStation返事] #846", msg)
+        self.assertIn("2件", msg)
+        self.assertIn("「完了」", msg)
+        self.assertNotIn("\n", msg)
+
+
+
+class FakeMcp:
+    def __init__(self):
+        self.tasks, self.comments, self.posted = {}, {}, []
+        self.task_labels = mcp.task_labels
+        self.status_of = mcp.status_of
+        self._descendant_ids = mcp._descendant_ids
+
+    def ts(self, path, method="GET", body=None):
+        return list(self.comments[int(path.split("/")[2])])
+
+    def comment(self, tid, text):
+        self.posted.append((tid, text))
+
+
+class RunRepliesFlow(unittest.TestCase):
+    CONF = {"trusted_creator_ids": [7], "desks": [HUB, OPS],
+            "reply_roots": [{"task_id": 845, "desk": "ラボ/統括"}]}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self._store = rq.STORE_PATH
+        rq.STORE_PATH = os.path.join(self.tmp.name, "requests.json")
+        self.rings = []
+        self._fp, self._ring = dsp.find_pane, dsp.ring
+        dsp.find_pane = lambda desk: "%" + desk["key"]
+        dsp.ring = lambda pane, msg: (self.rings.append((pane, msg)), "sent")[1]
+        self.m = FakeMcp()
+        root = task(845, 8)
+        root["related_tasks"]["subtask"] = [{"id": 846}]
+        self.m.tasks = {845: root, 846: task(846, 8, ["連絡待ち"], parent=845), 900: task(900, 8)}
+        self.m.comments = {845: [], 846: [cm(1, 8, "🚨 エスカ")], 900: [cm(2, 7)]}
+
+    def tearDown(self):
+        dsp.find_pane, dsp.ring = self._fp, self._ring
+        rq.STORE_PATH = self._store
+        self.tmp.cleanup()
+
+    def run_at(self, now):
+        ts = list(self.m.tasks.values())
+        dsp.run_replies(self.m, self.CONF, ts, {t["id"]: t for t in ts}, now, False)
+
+    def test_flow(self):
+        self.run_at(1000)                       # 初回: 既存は既読・送らない
+        self.assertEqual(self.rings, [])
+        self.assertIsNone(rq.get(900))          # 届け先の無いタスクは見ない
+        self.m.comments[846].append(cm(3, 7, "B でお願いします"))
+        self.run_at(1060)
+        self.assertEqual(len(self.rings), 1)
+        self.assertEqual(self.rings[0][0], "%ラボ/統括")
+        self.assertIn("1件", self.rings[0][1])
+        self.run_at(1120)                       # 返事待ち中: 送らない
+        self.assertEqual(len(self.rings), 1)
+        self.run_at(1060 + 601)                 # 10分過ぎ: 再送
+        self.assertEqual(len(self.rings), 2)
+        self.m.comments[846].append(cm(4, 8, "🤖【ラボ/統括】 承知しました"))
+        self.run_at(1800)                       # 課のコメント＝受け取り
+        self.run_at(3000)
+        self.assertEqual(len(self.rings), 2)
+        self.assertIsNone(rq.get(846)["watch"]["pending"])
+
+    def test_status_move_by_morita_and_not_by_ai(self):
+        self.run_at(1000)
+        self.m.tasks[846]["labels"] = []
+        self.m.tasks[846]["done"] = True        # 森田さんが完了に
+        self.run_at(1060)
+        self.assertEqual(len(self.rings), 1)
+        self.assertIn("「完了」", self.rings[0][1])
+
+    def test_ai_status_move_is_not_notified(self):
+        self.run_at(1000)
+        rq.update(846, lambda s: s.update(ai_status_at=1050))
+        self.m.tasks[846]["labels"] = []
+        self.m.tasks[846]["started_at"] = "2026-11-28T00:00:00Z"
+        self.run_at(1060)
+        self.assertEqual(self.rings, [])
+
+    def test_giveup_after_three(self):
+        self.run_at(1000)
+        self.m.comments[846].append(cm(3, 7, "?"))
+        for i in range(4):
+            self.run_at(1060 + i * 601)
+        self.assertEqual(len(self.rings), 3)
+        self.assertTrue(any("未配達" in t for _, t in self.m.posted))
+
+
 if __name__ == "__main__":
     unittest.main()

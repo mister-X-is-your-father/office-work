@@ -57,6 +57,8 @@ v3.0 追加（部署への依頼＝hq-94 設計案・2026-11-27 森田 OK。共�
   accept_request（受付の返事＝配達役の再送を止める・中身は start_task）/
   route_request（統括専用の割り振り＝依頼先ラベルの付け替え＋記録＋再配達）。
   配達（tmux の呼び鈴）は taskstation-dispatch.py（systemd timer）が担う。
+v3.1 追加（返事の呼び鈴）: get_task に直近コメント（comments）を載せる / ステータスを動かすツールは
+  rq.note_ai_status で印を残す（配達役が「森田さんが動かした」と誤認しないため）。
 プロトコル: MCP 2024-11-05 / JSON-RPC 2.0 / 行区切り JSON over stdio。
 """
 import json
@@ -480,7 +482,24 @@ def t_get_task(a):
         "blocks": [{"id": x["id"], "title": x["title"]}
                    for x in (rel.get("precedes") or [])],
         "ai_notes": [{"kind": n.get("kind"), "text": (n.get("text") or "")[:500]} for n in ai_notes[-10:]],
+        "comments": _recent_comments(a["task_id"]),
     }, ensure_ascii=False)
+
+
+def _recent_comments(task_id, n=10):
+    """直近のコメント（全員閲覧のもの）。森田さんの返事を課が読めるように get_task に載せる（v3.1）。"""
+    try:
+        cs = ts(f"/tasks/{task_id}/comments") or []
+    except Exception:
+        return []
+    out = []
+    for c in cs[-n:]:
+        au = c.get("author") or {}
+        out.append({"id": c.get("id"), "created": c.get("created"),
+                    "author": au.get("name") or au.get("username") or str(au.get("id")),
+                    "by_human": au.get("username") not in AI_USERS,
+                    "text": (c.get("comment") or "")[:2000]})
+    return out
 
 
 def t_add_note(a):
@@ -527,6 +546,7 @@ def t_complete_task(a):
     comment(a["task_id"], f"🤖 ✅ 完了報告\n\n{a['summary']}")
     safe_update(a["task_id"], {"done": True, "percent_done": 100})
     remove_label(a["task_id"], WAIT_LABEL)
+    rq.note_ai_status(a["task_id"])
     return f"タスク #{a['task_id']} を完了にし、完了報告コメントを投稿しました"
 
 
@@ -611,6 +631,7 @@ def t_start_task(a):
     # doing化: percent は safe_update が既存値を維持。連絡待ちラベルは外す
     safe_update(a["task_id"], {"done": False, "started_at": now_iso()})
     remove_label(a["task_id"], WAIT_LABEL)
+    rq.note_ai_status(a["task_id"])
     if a.get("plan"):
         comment(a["task_id"], f"🤖 ▶ 着手します\n\n{a['plan']}")
     return f"タスク #{a['task_id']} に着手しました（進行中）"
@@ -621,6 +642,7 @@ def t_escalate(a):
     # waiting化: percent/started は維持
     safe_update(a["task_id"], {"done": False})
     add_label(a["task_id"], WAIT_LABEL)
+    rq.note_ai_status(a["task_id"])
     msg = f"🚨 エスカレーション（人間の判断が必要です）\n\n■ 状況\n{a['reason']}"
     if a.get("options"):
         msg += f"\n\n■ 提案・選択肢\n{a['options']}"
@@ -635,6 +657,7 @@ def t_resume_task(a):
         raise Exception(f"#{a['task_id']} は連絡待ちではありません。着手は start_task を使ってください")
     remove_label(a["task_id"], WAIT_LABEL)
     safe_update(a["task_id"], {"done": False, "started_at": now_iso()})
+    rq.note_ai_status(a["task_id"])
     if a.get("note"):
         comment(a["task_id"], f"🤖 ▶ 再開します\n\n{a['note']}")
     return f"タスク #{a['task_id']} を再開しました（進行中）"
@@ -1012,6 +1035,7 @@ def t_accept_request(a):
         return f"#{tid} は受付済みです（変更なし）"
     safe_update(tid, {"done": False, "started_at": now_iso()})
     remove_label(tid, WAIT_LABEL)
+    rq.note_ai_status(tid)
     msg = "🤖 📥 依頼を受け付けました"
     if a.get("plan"):
         msg += f"\n\n{a['plan']}"
@@ -1163,6 +1187,8 @@ INSTRUCTIONS = (
     "「[TaskStation依頼] #N」が入力されたら get_task で読み、作成者が森田さんか確かめ、"
     "受けるなら accept_request(plan付き)。進み具合は post_comment、森田さんの判断が要るときは escalate、"
     "済んだら complete_task。統括は route_request で課に割り振れる。コメントには自動で【部署】が付く。"
+    "「[TaskStation返事] #N」が入力されたら、森田さんがコメントかステータス変更で答えた合図。"
+    "get_task の comments で読み、post_comment で返事をするかタスクを動かす（それが受け取りの返事になる）。"
 )
 
 

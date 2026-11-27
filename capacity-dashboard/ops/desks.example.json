@@ -1,6 +1,8 @@
 {
   "_doc": "依頼先の一覧（SoT は leo の ~/.config/taskstation/desks.json。これは雛形）。label 省略時は「依頼先:<key>」。enabled=false の部署には配達しない。hub=true は統括（route_request を使える）。",
   "trusted_creator_ids": [7],
+  "_reply_roots": "依頼先ラベルの無いタスクで、森田さんの返事（コメント・連絡待ちからの移動）を届ける先。task_id とその配下 → desk",
+  "reply_roots": [{"task_id": 845, "desk": "おしゃべりラボ/統括"}],
   "desks": [
     {"key": "おしゃべりラボ/統括", "business": "おしゃべりラボ", "hub": true, "enabled": true,
      "tmux_session": "おしゃべりラボ-統括", "cwd": "~/apps/oshaberi-lab/hq"},

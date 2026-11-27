@@ -12,6 +12,14 @@
 - 「届いた」の確定は受付の返事（MCP accept_request）。ACK_TIMEOUT 内に無ければ再送、MAX_SENDS 回で諦めて
   タスクに「未配達」を書き、統括に知らせる。
 - --dry-run: 送らず、コメントもせず、判断だけを表示する。
+
+返事の呼び鈴（v3.1・森田さん 11/28「1分ごとに回して、あれば通知」）:
+- 森田さん（trusted_creator_ids）がコメントを書いたら、または連絡待ちのタスクを森田さんが「完了」「進行中」に
+  動かしたら、担当の課に「[TaskStation返事] #N …」とだけ届ける（本文は送らない・同じ確かめ付きの送り手）。
+- 届け先: 依頼先ラベルの課 → 無ければ desks.json の reply_roots（例: #845 の下は統括）→ それ以外は届けない。
+- 受け取りの確定: 届けた後に、課（森田さん以外・配達役以外）がコメントするか、タスクのステータスが動く。
+  再送・未配達は依頼と同じ（10分毎・3回）。届けたコメントは id で控え、二度届けない。
+- 初めて見るタスクは、その時点の既存コメントを「既読」として控える（過去分を一斉に届けない）。
 """
 import fcntl
 import importlib.util
@@ -114,6 +122,58 @@ def decide(st, now):
     return "send" if sends < MAX_SENDS else "giveup"
 
 
+BOT_PREFIXES = ("📨", "⚠️ 未配達")  # 配達役自身のコメント（受け取りの返事とみなさない）
+AI_TOUCH_WINDOW = 180  # この秒数以内に AI がステータスを動かした印があれば、森田さんの操作とみなさない
+
+
+def _cid(c):
+    return int(c.get("id") or 0)
+
+
+def _author(c):
+    return (c.get("author") or {}).get("id")
+
+
+def is_bot_comment(c):
+    return (c.get("comment") or "").startswith(BOT_PREFIXES)
+
+
+def new_human_comments(comments, seen_max, trusted):
+    """seen_max より新しい、信頼できる人（森田さん）のコメント。"""
+    return [c for c in comments if _cid(c) > seen_max and _author(c) in trusted]
+
+
+def reply_acked(pending, comments, status, trusted):
+    """返事の呼び鈴が受け取られたか: 送った後に課がコメントした / ステータスが動いた。"""
+    if status != pending.get("status_at_send"):
+        return True
+    return any(_cid(c) > pending.get("max_cid", 0) and _author(c) not in trusted and not is_bot_comment(c)
+               for c in comments)
+
+
+def human_status_change(prev, cur, ai_status_at, now):
+    """連絡待ち→完了/進行中 で、直前に AI の印が無ければ森田さんの操作とみなす。"""
+    return (prev == "waiting" and cur in ("done", "doing", "todo")
+            and now - (ai_status_at or 0) > AI_TOUCH_WINDOW)
+
+
+STATUS_WORD = {"done": "完了", "doing": "進行中", "todo": "未着手"}
+
+
+def reply_text(task, n_comments, moved_to):
+    title = re.sub(r"[\x00-\x1f\x7f]", " ", task.get("title") or "").strip()
+    if len(title) > 40:
+        title = title[:40] + "…"
+    what = []
+    if n_comments:
+        what.append(f"森田さんのコメントが付きました（{n_comments}件）")
+    if moved_to:
+        what.append(f"森田さんが「{STATUS_WORD.get(moved_to, moved_to)}」に動かしました")
+    return (f"[TaskStation返事] #{task['id']}「{title}」に" + "・".join(what) + "。"
+            f"get_task の comments で読み、post_comment で返事をするかタスクを動かしてください"
+            f"（それが受け取りの返事になります）。")
+
+
 def doorbell_text(task, desk):
     title = re.sub(r"[\x00-\x1f\x7f]", " ", task.get("title") or "").strip()
     if len(title) > 40:
@@ -183,6 +243,13 @@ def run(dry=False):
     by_id = {t["id"]: t for t in tasks}
     hub = next((d for d in enabled if d.get("hub")), None)
     now = int(time.time())
+    try:
+        run_requests(mcp, conf, tasks, by_id, hub, now, dry)
+    finally:
+        run_replies(mcp, conf, tasks, by_id, now, dry)
+
+
+def run_requests(mcp, conf, tasks, by_id, hub, now, dry):
     for t in tasks:
         if t.get("done"):
             continue
@@ -251,6 +318,76 @@ def run(dry=False):
                        "no-pane": "セッションが見つからない", "enter_failed": "Enter が効かない"}.get(res, res)
                 mcp.comment(tid, f"📨 {desk['key']} に 30 分以上届けられていません（{why}）。届けられるまで試し続けます")
                 rq.update(tid, lambda s: s.update(blocked_noted=True))
+
+
+def reply_desk(t, conf, by_id, mcp):
+    """返事を届ける課: 依頼先ラベル → reply_roots の配下 → None。"""
+    for name in rq.request_labels(mcp.task_labels(t)):
+        d = rq.desk_by_label(conf, name)
+        if d:
+            return d
+    for r in conf.get("reply_roots") or []:
+        root = int(r.get("task_id") or 0)
+        if t["id"] == root or t["id"] in mcp._descendant_ids(root, by_id):
+            return rq.desk_by_key(conf, r.get("desk") or "")
+    return None
+
+
+def run_replies(mcp, conf, tasks, by_id, now, dry):
+    trusted = set(conf.get("trusted_creator_ids") or [])
+    hub = next((d for d in conf["desks"] if d.get("hub") and d.get("enabled")), None)
+    for t in tasks:
+        tid = t["id"]
+        st = rq.get(tid) or {}
+        w = st.get("watch")
+        if t.get("done") and not (w and w.get("last_status") != "done") and not (w and w.get("pending")):
+            continue  # 完了済みで、見張り中に完了へ変わったのでもないものは見ない
+        desk = reply_desk(t, conf, by_id, mcp)
+        if not desk or not desk.get("enabled"):
+            continue
+        status = mcp.status_of(t)
+        comments = mcp.ts(f"/tasks/{tid}/comments") or []
+        max_cid = max([_cid(c) for c in comments] or [0])
+        if w is None:  # 初めて見る: 既存分は既読扱い
+            print(f"#{tid}: 返事の見張りを開始（{desk['key']}・既存コメント {len(comments)} 件は既読）")
+            if not dry:
+                rq.update(tid, lambda s: s.update(watch={"seen_max": max_cid, "last_status": status}))
+            continue
+        new = new_human_comments(comments, w.get("seen_max", 0), trusted)
+        moved = status if human_status_change(w.get("last_status"), status, st.get("ai_status_at"), now) else None
+        pend = w.get("pending")
+        if new or moved:  # 新しい知らせ: 送り直しの回数を0から数え直す
+            pend = {"n": (pend or {}).get("n", 0) + len(new), "moved": moved or (pend or {}).get("moved"),
+                    "sends": 0, "last_send": 0, "desk": desk["key"]}
+        w2 = dict(w, seen_max=max(w.get("seen_max", 0), max_cid), last_status=status)
+        if pend and pend.get("sends") and reply_acked(pend, comments, status, trusted):
+            print(f"#{tid}: 返事の呼び鈴は受け取られた")
+            pend = None
+        action = decide(pend, now) if pend else "skip"
+        if action == "giveup":
+            print(f"#{tid}: 返事の呼び鈴 {MAX_SENDS} 回で受け取りなし→未配達")
+            if not dry:
+                mcp.comment(tid, f"⚠️ 未配達: 森田さんの返事を {desk['key']} に {MAX_SENDS} 回届けましたが、"
+                                 "受け取りの返事（コメントかタスクの移動）がありません")
+                if hub and hub["key"] != desk["key"]:
+                    hp = find_pane(hub)
+                    if hp:
+                        ring(hp, f"[TaskStation未配達] #{tid} の森田さんの返事が {desk['key']} に届いていません。"
+                                 "get_task で確認してください。")
+            pend = None
+        elif action == "send":
+            pane = find_pane(desk)
+            if dry:
+                print(f"#{tid}: 返事を送る予定 → {desk['key']} pane={pane}")
+            else:
+                res = ring(pane, reply_text(t, pend["n"], pend.get("moved"))) if pane else "no-pane"
+                print(f"#{tid}: 返事の呼び鈴 → {desk['key']} pane={pane} → {res}")
+                if res == "sent":
+                    pend = dict(pend, sends=pend["sends"] + 1, last_send=now,
+                                status_at_send=status, max_cid=max_cid)
+        w2["pending"] = pend
+        if not dry:
+            rq.update(tid, lambda s: s.update(watch=w2))
 
 
 def main():

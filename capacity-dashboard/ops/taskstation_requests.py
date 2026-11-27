@@ -6,6 +6,7 @@ MCP（各部署セッション内で動く）と配達役 taskstation-dispatch.p
 - 依頼先の一覧（SoT）: ~/.config/taskstation/desks.json（リポジトリには desks.example.json）
 - 依頼の状態（配達・受付・割り振り）: ~/.local/share/taskstation-fable/requests.json
   （人間向けの記録はタスクコメント。こちらは機械が再送・信頼判定に使う控え）
+  返事の呼び鈴（森田さんのコメント・ステータス変更を課へ知らせる）の控えも同じストアの "watch" に置く。
 """
 import fcntl
 import json
@@ -121,6 +122,15 @@ def mark_routed(task_id, from_key, to_key, reason):
         st["routed"] = True
         reset_for_desk(st, to_key)
     return update(task_id, fn)
+
+
+def note_ai_status(task_id):
+    """AI（MCP）がステータスを動かした印。配達役が「森田さんが動かした」と誤認しないために使う。
+    MCP の本処理を妨げないよう、失敗は握る。"""
+    try:
+        update(task_id, lambda st: st.update(ai_status_at=int(time.time())))
+    except Exception:
+        pass
 
 
 def mark_acked(task_id, desk_key):
